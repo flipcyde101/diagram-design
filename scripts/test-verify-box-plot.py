@@ -1425,6 +1425,183 @@ def run_cases(h: Harness) -> int:
         shipped_with(vanish, (AUTH_G, '<g style="animation: vanish 1s forwards" data-name="Auth"')),
         1, "never drawn",
     )
+    # Greptile 2026-12-11 (head 51dabed): important declarations, animated wrappers, selector priority.
+    h.expect_clean(
+        "an important inline opacity outlasts an animation that ends hidden",
+        shipped_with(vanish, (AUTH_MEDIAN, AUTH_MEDIAN.replace(
+            'data-role="median"',
+            'data-role="median" style="opacity: 1 !important; animation: vanish 1s forwards"'
+        ))),
+    )
+    h.expect_clean(
+        "an important stylesheet opacity outlasts an inline animation that ends hidden",
+        shipped_with(styled(
+            "@keyframes vanish { from { opacity: 1 } to { opacity: 0 } } "
+            'line[data-role="median"] {opacity: 1 !important}'
+        ), (AUTH_MEDIAN, AUTH_MEDIAN.replace(
+            'data-role="median"', 'data-role="median" style="animation: vanish 1s forwards"'
+        ))),
+    )
+    for wrapper in ("a", "switch"):
+        h.expect_findings(
+            "a median inside an animated <%s> wrapper is one finding" % wrapper,
+            shipped_with(vanish, (AUTH_MEDIAN, '<%s style="animation: vanish 1s forwards">%s</%s>'
+                                  % (wrapper, AUTH_MEDIAN, wrapper))),
+            1, "never drawn",
+        )
+    h.expect_findings(
+        "a :not() selector keeps its priority over a later plain reset",
+        shipped_with(styled(
+            "@keyframes vanish { from { opacity: 1 } to { opacity: 0 } } "
+            ".target:not(.missing){animation: vanish 1s forwards} .target{animation: none}"
+        ), (AUTH_MEDIAN, AUTH_MEDIAN.replace('data-role="median"', 'data-role="median" class="target"'))),
+        1, "never drawn",
+    )
+    # An important declaration or a reset only excuses a hiding animation when the
+    # checker knows the rule applies; a rule it can only approximate never does.
+    inline_vanish = (AUTH_MEDIAN, AUTH_MEDIAN.replace(
+        'data-role="median"', 'data-role="median" id="m" class="target kept" '
+        'style="animation: vanish 1s forwards"'))
+    for label, css in (
+            ("a child combinator that does not reach the median",
+             'svg > line[data-role="median"] {opacity: 1 !important}'),
+            ("an attribute operator that does not match the median",
+             'line[data-role^="whisker"] {opacity: 1 !important}'),
+            ("a media query that never applies",
+             '@media not all { line[data-role="median"] {opacity: 1 !important} }'),
+            ("a pseudo-element",
+             'line[data-role="median"]::before {opacity: 1 !important}'),
+            ("an opacity that resolves to zero",
+             'line[data-role="median"] {--alpha: 0; opacity: var(--alpha) !important}'),
+            ("an opacity with an invalid unit",
+             'line[data-role="median"] {opacity: 1px !important}')):
+        h.expect_findings(
+            "an important opacity from %s does not excuse a hiding animation" % label,
+            shipped_with(styled("@keyframes vanish { from { opacity: 1 } to { opacity: 0 } } " + css),
+                         inline_vanish),
+            1, "never drawn",
+        )
+    class_median = (AUTH_MEDIAN, AUTH_MEDIAN.replace(
+        'data-role="median"', 'data-role="median" id="m" class="target kept"'))
+    for label, css in (
+            ("a negation that does not match", ".target:not(.kept){animation: none} "
+             ".target{animation: vanish 1s forwards}"),
+            ("an :is() that does not match", ".target:is(.missing){animation: none} "
+             ".target{animation: vanish 1s forwards}"),
+            ("a quoted parenthesis inside :where()", 'line:where([data-note=")"], .target)'
+             "{animation: none} .target{animation: vanish 1s forwards}"),
+            ("a pseudo-element", ".target::before{animation: none} "
+             ".target{animation: vanish 1s forwards}"),
+            ("a legacy pseudo-element", ".target:after{animation: none} "
+             ".target{animation: vanish 1s forwards}")):
+        h.expect_findings(
+            "a reset through %s does not cancel a hiding animation" % label,
+            shipped_with(styled("@keyframes vanish { from { opacity: 1 } to { opacity: 0 } } " + css),
+                         class_median),
+            1, "never drawn",
+        )
+    for selector, priority in (
+            ("line:nth-child(1 of #m)", (1, 1, 1)),
+            ('line:where([data-note=")"], .target)', (0, 0, 1)),
+            (".target:not(.missing)", (0, 2, 0)),
+            (".target:is(.a, #b)", (1, 1, 0)),
+            (":is(.a:not(.b, .c).d)", (0, 3, 0)),
+            (".target::before", (0, 1, 1)),
+            (".target:after", (0, 1, 1)),
+            ('[data-name="Auth"] line[data-role="median"]', (0, 2, 1))):
+        got = verify.selector_priority(selector)
+        h.check("CSS priority of %s is %s" % (selector, priority), got == priority, "got %s" % (got,))
+    h.expect_clean(
+        "a definite later reset still cancels a hiding animation",
+        shipped_with(styled(
+            "@keyframes vanish { from { opacity: 1 } to { opacity: 0 } } "
+            ".target{animation: vanish 1s forwards} .target.kept{animation: none}"
+        ), class_median),
+    )
+    h.expect_clean(
+        "an animation on a pseudo-element leaves the mark drawn",
+        shipped_with(styled(
+            "@keyframes vanish { from { opacity: 1 } to { opacity: 0 } } "
+            ".target::after{animation: vanish 1s forwards}"
+        ), class_median),
+    )
+    h.expect_findings(
+        "deeply nested :is() is read without a crash",
+        shipped_with(styled(
+            "@keyframes vanish { from { opacity: 1 } to { opacity: 0 } } "
+            + ":is(" * 1100 + ".target" + ")" * 1100 + "{animation: none}"
+        ), inline_vanish),
+        1, "never drawn",
+    )
+    # Second review (gpt-6.3-astra): certainty, cascade and label gaps.
+    for label, css, swap in (
+            ("a dropped universal ancestor", "#w * .target {opacity: 1 !important}",
+             (AUTH_MEDIAN, '<g id="w">%s</g>' % inline_vanish[1])),
+            ("an id that differs in case", "#M {opacity: 1 !important}", inline_vanish),
+            ("an inactive stylesheet type", '</style><style type="text/plain">'
+             "#m {opacity: 1 !important}", inline_vanish),
+            ("a layered important animation over an unlayered important reset",
+             ".target.target {animation: none !important} "
+             "@layer motion { .target {animation: vanish 1s forwards !important} }", class_median),
+            ("a deeply nested id that outranks a later reset",
+             '[data-name="Auth"] line' + ":is(" * 33 + "#m" + ")" * 33
+             + " {animation: vanish 1s forwards} line {animation: none}", class_median),
+            ("a double colon inside a quoted attribute value",
+             'line[data-key="Auth::median"] {animation: vanish 1s forwards}',
+             (AUTH_MEDIAN, AUTH_MEDIAN.replace('data-role="median"',
+                                               'data-role="median" data-key="Auth::median"')))):
+        h.expect_findings(
+            "%s does not excuse a hiding animation" % label,
+            shipped_with(styled("@keyframes vanish { from { opacity: 1 } to { opacity: 0 } } " + css),
+                         swap),
+            1, "never drawn",
+        )
+    for label, style in (
+            ("a later important opacity that may resolve to zero",
+             "--alpha: 0; opacity: 1 !important; opacity: var(--alpha) !important; "
+             "animation: vanish 1s forwards"),
+            ("an opacity with a trailing decimal point",
+             "opacity: 1. !important; animation: vanish 1s forwards"),
+            ("a display value that does not exist",
+             "display: visible !important; animation: off 1s forwards")):
+        h.expect_findings(
+            "%s does not excuse a hiding animation" % label,
+            shipped_with(styled("@keyframes vanish { from { opacity: 1 } to { opacity: 0 } } "
+                                "@keyframes off { to { display: none } }"),
+                         (AUTH_MEDIAN, AUTH_MEDIAN.replace(
+                             'data-role="median"', 'data-role="median" style="%s"' % style))),
+            1, "never drawn",
+        )
+    h.expect_clean(
+        "a pseudo-element rule on a wrapper leaves its median drawn",
+        shipped_with(styled("#link::after {display: none}"),
+                     (AUTH_MEDIAN, '<a id="link">%s</a>' % AUTH_MEDIAN)),
+    )
+    h.expect_findings(
+        "an animated <a> around a label's text hides the label",
+        shipped_with(vanish, (AUTH_LABEL, AUTH_LABEL.replace(
+            '>Auth</text>', '><a style="animation: vanish 1s forwards">Auth</a></text>'))),
+        1, "hides its bound label",
+    )
+    h.expect_findings(
+        "an animation on the label itself hides it",
+        shipped_with(vanish, (AUTH_LABEL, AUTH_LABEL.replace(
+            '<text data-name="Auth"', '<text data-name="Auth" style="animation: vanish 1s forwards"'))),
+        1, "hides its bound label",
+    )
+    for wrapper in ("a", "switch"):
+        h.expect_findings(
+            "a bound label inside an animated <%s> wrapper is one finding" % wrapper,
+            shipped_with(vanish, (AUTH_LABEL, '<%s style="animation: vanish 1s forwards">%s</%s>'
+                                  % (wrapper, AUTH_LABEL, wrapper))),
+            1, "hides its bound label",
+        )
+        h.expect_findings(
+            "a bound label inside a fill-opacity 0 <%s> wrapper is one finding" % wrapper,
+            shipped_with((AUTH_LABEL, '<%s fill-opacity="0">%s</%s>'
+                          % (wrapper, AUTH_LABEL, wrapper))),
+            1, "hides its bound label",
+        )
     h.expect_findings(
         "animation-direction longhand is read independently",
         shipped_with(styled(

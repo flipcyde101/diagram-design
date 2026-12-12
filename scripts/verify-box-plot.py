@@ -939,6 +939,143 @@ def compound_requirement(compound: str):
     return frozenset(tokens) if tokens else None
 
 
+QUOTED_CSS_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
+LEGACY_PSEUDO_ELEMENTS = ("before", "after", "first-line", "first-letter")
+PSEUDO_ELEMENT_RE = re.compile(
+    r"::|:(?:%s)(?![\w-])" % "|".join(LEGACY_PSEUDO_ELEMENTS), re.IGNORECASE)
+SELECTOR_NESTING_LIMIT = 32
+
+
+def _split_top_commas(text: str) -> list:
+    parts, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        if char in "([":
+            depth += 1
+        elif char in ")]" and depth:
+            depth -= 1
+        elif char == "," and not depth:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
+
+
+def selector_priority(selector: str, _depth: int = 0) -> tuple:
+    """CSS priority (ids, classes/attributes/pseudo-classes, types) of the
+    original selector text. `:not()`, `:is()` and `:has()` count their most
+    specific argument, `:nth-child(An+B of S)` adds S's, and `:where()`
+    counts nothing, so a negation that compound_requirement() drops still
+    raises the rule's priority. Quoted strings never read as structure, and
+    nesting past SELECTOR_NESTING_LIMIT stops counting instead of recursing.
+    """
+    rest = QUOTED_CSS_RE.sub('""', selector)
+    ids = classes = types = 0
+    index = 0
+    out = []
+    while index < len(rest):
+        match = re.match(r"::?([\w-]+)\(", rest[index:])
+        if match:
+            depth, end = 1, index + match.end()
+            while end < len(rest) and depth:
+                depth += {"(": 1, ")": -1}.get(rest[end], 0)
+                end += 1
+            name = match.group(1).lower()
+            inner = rest[index + match.end():end - 1]
+            if rest[index:index + 2] == "::":
+                types += 1
+            elif name in ("not", "is", "has", "matches"):
+                if _depth < SELECTOR_NESTING_LIMIT:
+                    best = max((selector_priority(part, _depth + 1)
+                                for part in _split_top_commas(inner)), default=(0, 0, 0))
+                    ids, classes, types = ids + best[0], classes + best[1], types + best[2]
+            elif name in ("nth-child", "nth-last-child"):
+                classes += 1
+                of = re.search(r"\bof\b", inner, re.IGNORECASE)
+                if of and _depth < SELECTOR_NESTING_LIMIT:
+                    best = max((selector_priority(part, _depth + 1)
+                                for part in _split_top_commas(inner[of.end():])), default=(0, 0, 0))
+                    ids, classes, types = ids + best[0], classes + best[1], types + best[2]
+            elif name != "where":
+                classes += 1
+            out.append(" ")
+            index = end
+            continue
+        out.append(rest[index])
+        index += 1
+    flat = re.sub(r"\[[^\]]*\]", lambda m: " .__attr ", "".join(out))
+    legacy = r"(?<!:):(?:%s)(?![\w-])" % "|".join(LEGACY_PSEUDO_ELEMENTS)
+    types += len(re.findall(legacy, flat, re.IGNORECASE))
+    flat = re.sub(legacy, " ", flat, flags=re.IGNORECASE)
+    ids += len(re.findall(r"#[\w-]+", flat))
+    classes += len(re.findall(r"\.[\w-]+", flat))
+    classes += len(re.findall(r"(?<!:):(?!:)[\w-]+", flat))
+    types += len(re.findall(r"::[\w-]+", flat))
+    types += len(re.findall(r"(?:^|[\s>+~])([a-zA-Z][\w-]*)", flat))
+    return ids, classes, types
+
+
+def selector_is_exact(compounds: list, relations: list) -> bool:
+    """Whether the matcher reads this selector exactly, so a match is certain.
+
+    The matcher widens on purpose (a `>` reads as any ancestor, pseudo-classes
+    and negations drop out, attribute operators other than `=` read as
+    presence), which is safe for finding a hide but never for excusing one.
+    Only descendant combinators, types, classes, ids and `[attr]` /
+    `[attr=value]` without a flag are exact. Ids and values compare lowercased,
+    so an ancestor may not use them (subject_case_checks() covers the subject),
+    and a `*` ancestor, which the matcher drops, is not exact either.
+    """
+    if any(relation != " " for relation in relations):
+        return False
+    for index, compound in enumerate(compounds):
+        if ":" in compound or "\\" in compound or "|" in compound:
+            return False
+        ancestor = index < len(compounds) - 1
+        if ancestor and (compound.startswith("*") or "#" in compound
+                         or compound_requirement(compound) is None and not re.match(
+                             r"[A-Za-z]", compound)):
+            return False
+        for bracket in re.findall(r"\[[^\]]*\]", compound):
+            parsed = ATTR_SELECTOR_RE.fullmatch(bracket)
+            if parsed is None or parsed.group(6) or parsed.group(2) not in (None, "="):
+                return False
+            if ancestor and parsed.group(2):
+                return False
+    return True
+
+
+def subject_case_checks(compound: str) -> tuple:
+    """(attribute, exact value) pairs the subject's ids and `[attr=value]`
+    require, case preserved: the matcher lowercases both, the browser does not."""
+    bare = re.sub(r"\[[^\]]*\]", " ", compound)
+    checks = [("id", name) for name in re.findall(r"#([\w-]+)", bare)]
+    for bracket in re.findall(r"\[[^\]]*\]", compound):
+        parsed = ATTR_SELECTOR_RE.fullmatch(bracket)
+        if parsed and parsed.group(2) == "=":
+            value = next((part for part in parsed.group(3, 4, 5) if part is not None), "")
+            checks.append((parsed.group(1).lower(), value))
+    return tuple(checks)
+
+
+def subject_pseudo_element(compound: str) -> bool:
+    """Whether the subject compound names a pseudo-element, read outside
+    quoted strings and attribute brackets."""
+    bare = re.sub(r"\[[^\]]*\]", " ", QUOTED_CSS_RE.sub('""', compound))
+    return bool(PSEUDO_ELEMENT_RE.search(bare))
+
+
+def selector_nesting(selector: str) -> int:
+    """Deepest parenthesis nesting in the selector, quoted strings masked."""
+    deepest = depth = 0
+    for char in QUOTED_CSS_RE.sub('""', selector):
+        if char == "(":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif char == ")" and depth:
+            depth -= 1
+    return deepest
+
+
 def element_tokens(attrs: dict) -> set:
     tokens = set(attrs.get("class", "").split())
     if "id" in attrs:
@@ -1302,8 +1439,58 @@ def animation_terminal_direction(direction: str, iterations: str):
     return 0 if count % 2 else 1
 
 
-def declares_hidden_animation(css: str, keyframes: dict) -> bool:
-    """Whether cascaded declarations retain a hidden terminal keyframe value."""
+CSS_NUMBER_RE = re.compile(r"[+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?%?", re.IGNORECASE)
+VISIBLE_DISPLAY_VALUES = {
+    "inline", "block", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
+    "flow-root", "list-item", "table", "inline-table", "run-in",
+}
+
+
+def important_properties_of(css: str) -> set:
+    """Properties an `!important` declaration in `css` sets; animations cannot override them."""
+    return {prop for prop, _value, important in css_declarations(css) if important}
+
+
+def important_visibility_locks(css: str) -> set:
+    """Visibility properties an `!important` declaration in `css` provably keeps visible.
+
+    An animation cannot override an important declaration, so these never take
+    a keyframe value. Only a literal the browser accepts counts: a `var()`, a
+    `calc()` or an invalid value may resolve to hidden or be dropped, so it
+    excuses nothing.
+    """
+    return {prop for prop, value, important in css_declarations(css)
+            if important and keeps_visible(prop, value)}
+
+
+def keeps_visible(prop: str, value: str) -> bool:
+    value = value.strip().lower()
+    if prop == "opacity":
+        return bool(CSS_NUMBER_RE.fullmatch(value)) and float(value.rstrip("%")) > 0
+    if prop == "visibility":
+        return value == "visible"
+    return prop == "display" and value in VISIBLE_DISPLAY_VALUES
+
+
+def important_visibility_props(css: str) -> set:
+    """Visibility properties any `!important` declaration in `css` sets, whatever its value."""
+    return important_properties_of(css) & {"opacity", "visibility", "display"}
+
+
+def important_visibility_doubts(css: str) -> set:
+    """Visibility properties some `!important` declaration in `css` sets to a value
+    that may hide the element or that a browser drops, so it may win over a lock."""
+    return {prop for prop, value, important in css_declarations(css)
+            if important and prop in ("opacity", "visibility", "display")
+            and not keeps_visible(prop, value)}
+
+
+def declares_hidden_animation(css: str, keyframes: dict, locked: frozenset = frozenset()) -> bool:
+    """Whether cascaded declarations retain a hidden terminal keyframe value.
+
+    `locked`: properties an important declaration fixes on the element. A CSS
+    animation cannot override those, so their keyframe values never apply.
+    """
     state = {"name": [], "fill-mode": [], "direction": [], "iteration-count": []}
     important_properties = set()
 
@@ -1354,7 +1541,7 @@ def declares_hidden_animation(css: str, keyframes: dict) -> bool:
         if endpoint is not None:
             # Later animations replace the values of properties they also animate.
             retained.update(keyframes[name].get(endpoint, {}))
-    return any(retained.values())
+    return any(hidden for prop, hidden in retained.items() if prop not in locked)
 
 
 def animation_selector_rules(source: str, keyframes: dict, document=None) -> list:
@@ -1363,7 +1550,7 @@ def animation_selector_rules(source: str, keyframes: dict, document=None) -> lis
         return []
     rules = selector_rules(source, lambda body: ANIMATION_DECL_RE.search(blank_css_comments(body)),
                            document, with_declarations=True)
-    return sorted(rules, key=lambda rule: rule[-2])
+    return sorted(rules, key=lambda rule: rule[-3])
 
 
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
@@ -1589,10 +1776,18 @@ def sibling_positions(compounds: list, relations: list, document) -> set:
     return previous
 
 
-def style_rule_blocks(css: str):
+def style_rule_blocks(css: str, with_nesting: bool = False):
+    """(prelude, declarations) for each innermost rule. With `with_nesting`, a
+    third item says whether the rule sits inside another block (an @media,
+    @supports, @container, @layer or nesting rule) whose condition is not read."""
     css = mask_keyframes(css)
-    for rule in re.finditer(r"([^{};]+)\{([^{}]*)\}", mask_css_tokens(css)):
-        yield css[rule.start(1):rule.end(1)], css[rule.start(2):rule.end(2)]
+    masked = mask_css_tokens(css)
+    for rule in re.finditer(r"([^{};]+)\{([^{}]*)\}", masked):
+        found = css[rule.start(1):rule.end(1)], css[rule.start(2):rule.end(2)]
+        if with_nesting:
+            before = masked[:rule.start()]
+            found += (before.count("{") > before.count("}"),)
+        yield found
 
 
 def selector_rules(source: str, wanted, document=None, *, with_declarations=False) -> list:
@@ -1616,20 +1811,38 @@ def selector_rules(source: str, wanted, document=None, *, with_declarations=Fals
             variants = [blank_css_comments(body)]
         if not with_declarations and ("\\" in body or html.unescape(body) != body):
             variants.append(blank_comments_outside_strings(body))
+        media = attrs_of(re.match(r"<style\b(" + TAG_BODY + r"*)>", match.group(0),
+                                  re.IGNORECASE).group(1)).get("media", "").strip().lower()
+        sheet_type = attrs_of(re.match(r"<style\b(" + TAG_BODY + r"*)>", match.group(0),
+                                       re.IGNORECASE).group(1)).get("type", "").strip().lower()
+        conditional_sheet = media not in ("", "all") or sheet_type not in ("", "text/css")
         for css in variants:
-            for prelude, declarations in style_rule_blocks(css):
+            for prelude, declarations, nested in style_rule_blocks(css, with_nesting=True):
                 if not wanted(declarations):
                     continue
                 for compounds, relations in selector_steps(prelude):
                     kinds = [compound_kind(compound) for compound in compounds]
                     if not kinds:
                         continue
+                    pseudo = subject_pseudo_element(compounds[-1])
+                    if pseudo and not with_declarations:
+                        # A pseudo-element rule never styles the element itself.
+                        continue
                     extra = ()
                     if with_declarations:
-                        tokens = [token for _, required in kinds for token in required]
-                        ids = sum(token.startswith("#") for token in tokens)
-                        elements = sum(kind is not None for kind, _ in kinds)
-                        extra = ((ids, len(tokens) - ids, elements), declarations)
+                        # Priority from the original selector: compound_requirement() drops
+                        # :not(...), which still counts toward CSS priority. `exact`: the
+                        # match is certain, so the rule may excuse a hide; `pseudo`: the
+                        # rule styles a pseudo-element, never the mark itself; `floating`:
+                        # its precedence is not known (a layer, a condition, or nesting
+                        # past what selector_priority() counts); `checks`: case-exact
+                        # id and value requirements of the subject.
+                        selector = " ".join(compounds)
+                        exact = (not nested and not conditional_sheet
+                                 and selector_is_exact(compounds, relations))
+                        floating = nested or selector_nesting(selector) > SELECTOR_NESTING_LIMIT
+                        extra = (selector_priority(selector), declarations,
+                                 (exact, pseudo, floating, subject_case_checks(compounds[-1])))
                     if any(relation in ("+", "~") for relation in relations):
                         if document is None:
                             document = SelectorDocument(source)
@@ -1743,6 +1956,9 @@ def parse_series(source: str, findings: list, name: str) -> list:
     hide_rules = selector_rules(source, lambda css: declares_hidden(css, ("opacity",)), document)
     keyframes = keyframe_visibility(source, document)
     animation_rules = animation_selector_rules(source, keyframes, document)
+    important_rules = selector_rules(
+        source, lambda css: bool(important_visibility_props(blank_css_comments(css))),
+        document, with_declarations=True) if keyframes else []
 
     def hides_mark(tag, attrs, chain, at=None):
         tokens = element_tokens(attrs)
@@ -1750,10 +1966,50 @@ def parse_series(source: str, findings: list, name: str) -> list:
             return True
         if not keyframes:
             return False
-        declarations = [css for kind, subject, ancestors, positions, _, css in animation_rules
-                        if rule_selects(kind, subject, ancestors, positions, tag, tokens, chain, at)]
-        declarations.append(attrs.get("style", ""))
-        return declares_hidden_animation(";".join(declarations), keyframes)
+        # A pseudo-element rule never styles the mark. A rule the matcher only
+        # approximates may or may not apply, so try the cascade with and without it.
+        def certain(meta):
+            exact, pseudo, _floating, checks = meta
+            return exact and not pseudo and all(attrs.get(name) == value for name, value in checks)
+
+        matching = [(css, meta) for kind, subject, ancestors, positions, _, css, meta
+                    in animation_rules
+                    if not meta[1]
+                    and rule_selects(kind, subject, ancestors, positions, tag, tokens, chain, at)]
+        # Important opacity, visibility or display that provably keeps the mark visible,
+        # from the inline style or a rule certain to apply, outlasts an animation (CSS
+        # animations cannot override important declarations). Any other important
+        # declaration of the property that may apply could win instead, so it cancels the lock.
+        inline = attrs.get("style", "")
+        locked = important_visibility_locks(inline)
+        doubtful = important_visibility_doubts(inline)
+        for kind, subject, ancestors, positions, _, css, meta in important_rules:
+            if meta[1] or not rule_selects(kind, subject, ancestors, positions, tag, tokens,
+                                           chain, at):
+                continue
+            keeps = important_visibility_locks(css)
+            if certain(meta):
+                locked |= keeps
+            doubtful |= important_visibility_doubts(css)
+        locked = frozenset(locked - doubtful)
+        optional = [index for index, (_css, meta) in enumerate(matching) if not certain(meta)]
+        if len(optional) > 10:
+            # Too many uncertain rules to try each combination: fail closed.
+            return True
+        for mask in range(1 << len(optional)):
+            skipped = {index for bit, index in enumerate(optional) if mask >> bit & 1}
+            kept = [(css, meta) for index, (css, meta) in enumerate(matching)
+                    if index not in skipped]
+            orders = [kept]
+            if any(meta[2] for _css, meta in kept):
+                # A rule whose precedence is unknown may also outrank every other one.
+                orders.append([rule for rule in kept if not rule[1][2]]
+                              + [rule for rule in kept if rule[1][2]])
+            for order in orders:
+                declarations = [css for css, _meta in order] + [inline]
+                if declares_hidden_animation(";".join(declarations), keyframes, locked):
+                    return True
+        return False
 
     label_hide_rules = selector_rules(
         source, lambda css: declares_hidden(css, ("opacity", "fill-opacity")), document)
@@ -1828,10 +2084,10 @@ def parse_series(source: str, findings: list, name: str) -> list:
                       accent_colored[cstart],
                       currentcolored[cstart]))
     # Groups that stop everything inside them drawing.
-    hiding = [(group.body_at(), group.body_at() + len(group.group("body")))
-              for group in groups
-              if hides_mark("g", attrs_of(group.group("attrs")),
-                            around[group.start()], group.start())]
+    # Every supported container (<g>, <a>, <switch>), not only groups: an animated <a> hides its marks too.
+    hiding = [(cbody_at, cbody_end)
+              for ctag, cstart, cattrs_raw, cbody_at, cbody_end in containers
+              if hides_mark(ctag, attrs_of(cattrs_raw), around[cstart], cstart)]
     # A label is drawn by its fill, so fill-opacity 0 on it or anything
     # around it hides it too, though a box with fill-opacity 0 still draws.
     text_opacities = ("opacity", "fill-opacity")
@@ -1839,11 +2095,14 @@ def parse_series(source: str, findings: list, name: str) -> list:
                             or css_matches(tag, outer[index][1], outer[:index], label_hide_rules,
                                            page_positions[index])
                             for index, (tag, attrs) in enumerate(page))
-    label_hiding = [(group.body_at(), group.body_at() + len(group.group("body")))
-                    for group in groups
-                    if hides(attrs_of(group.group("attrs")), text_opacities)
-                    or css_matches("g", element_tokens(attrs_of(group.group("attrs"))),
-                                   around[group.start()], label_hide_rules, group.start())]
+    # Every supported container again, and the containers that hide marks
+    # (`hiding`, animations included) take their labels with them too.
+    label_hiding = hiding + [
+        (cbody_at, cbody_end)
+        for ctag, cstart, cattrs_raw, cbody_at, cbody_end in containers
+        if hides(attrs_of(cattrs_raw), text_opacities)
+        or css_matches(ctag, element_tokens(attrs_of(cattrs_raw)),
+                       around[cstart], label_hide_rules, cstart)]
     # `outer` ends with the root <svg> itself, so the root's strict ancestors are outer[:-1];
     # a nested <svg> sits inside the root, so its chain keeps the root.
     svgs = [("svg", attrs_of(m.group("attrs")), m.start(), outer if index else outer[:-1])
@@ -2140,6 +2399,14 @@ def parse_series(source: str, findings: list, name: str) -> list:
                     for tspan in TSPAN_RE.finditer(text.group("body"))) or (
                     drawn and (
                         page_hides_labels or inside_span(at, label_hiding)
+                        # A hiding container inside the label (an animated <a> around its
+                        # text) or an animation on the label or its tspans hides it too.
+                        or any(body_at + text.start("body") <= span_start
+                               < body_at + text.end("body")
+                               for span_start, _span_end in label_hiding)
+                        or hides_mark("text", tattrs, chain_at(at), at)
+                        or any(hides_mark("tspan", attrs_of(tspan.group("attrs")), text_chain)
+                               for tspan in TSPAN_RE.finditer(text.group("body")))
                         or css_matches("text", element_tokens(tattrs), chain_at(at),
                                        label_hide_rules, at)
                         or any(css_matches("tspan", tokens, ancestors, label_hide_rules, position)
